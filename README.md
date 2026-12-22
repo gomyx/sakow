@@ -1,107 +1,74 @@
 # sakow
 
-Small Python command for expiry warn across TLS certificates, written so the output can be committed and diffed.
+HTTP header auditing tool: sakow requests a page, reads the response headers, and says which protections are missing or contradict each other.
 
-sakow - expiry warn for TLS certificates, in Python
-
-
-## Documentation
-
-- [Usage guide](./USAGE.md): commands, flags and exit codes
-- [Design notes](./DESIGN.md): scope and the decisions behind the output format
-- [FAQ](./FAQ.md): common questions about expiry warn
-- [Changelog](./CHANGELOG.md): what changed in each release
-- [Examples](./EXAMPLES.md): sample inputs and the reports they produce
-- [Releases](https://github.com/gomyx/sakow/releases) and [wiki](https://github.com/gomyx/sakow/wiki)
-
-## Running it
+## Try it
 
 ```sh
-python -m sakow sample.tls
+sakow staging.corp.internal/login
 ```
 
-From code:
-
-```python
-from main import run
-
-code = run(["--write", "sample.tls"])
-raise SystemExit(code)
+```
+strict-transport-security   missing
+content-security-policy     present, allows 'unsafe-inline' scripts
+x-content-type-options      ok
+set-cookie session          no HttpOnly, no SameSite
+cache-control               public on a response that sets a cookie   <-- serious
+server                      reveals exact version nginx/1.18.0
 ```
 
-Exit codes: 0 clean, 1 findings, 2 unreadable input.
+## The serious one
 
-## Motivation
+That second to last kind of finding is why the tool exists. A shared cache is allowed to store a `public` response and hand it to the next visitor. If it carries a session cookie, one person can end up logged in as another. Each header looks reasonable alone; the trouble is in the pair, so sakow evaluates combinations rather than a checklist of names.
 
-It is easy to assume this is solved. It is not: the subject CN is ignored by modern clients when a SAN extension is present, while wildcards cover exactly one label, not sub-subdomains.
+Other combinations it knows:
 
-## Getting it
+- `Access-Control-Allow-Origin: *` together with credentials, which browsers refuse.
+- `X-Frame-Options` and a `frame-ancestors` directive that disagree.
+- `Vary` missing `Origin` when the allowed origin is echoed back.
+- A redirect from plain HTTP that sets cookies before reaching TLS.
+
+## Install
 
 ```sh
-pip install git+https://github.com/gomyx/sakow
+npm install --global ./sakow
 ```
 
-Single file, standard library only. Works on Python 3.10 or newer.
-
-## What it catches
-
-- Public certificate lifetimes are capped and keep getting shorter.
-- PEM bundles can hold certificates in any order, but servers expect leaf first.
-- Clock skew on a client makes a fresh certificate look not-yet-valid.
+Node 22. The only dependency is the runtime.
 
 ## Flags
 
-| Option | Effect |
+| Flag | Meaning |
 |---|---|
-| `--fail-fast` | stop at the first finding |
-| `-` | read from stdin |
-| `--format ndjson` | one JSON object per finding |
-| `--limit N` | inspect at most N certificates |
-| `--write` | save a repaired copy as <input>.fixed |
+| `--follow` | report every hop of a redirect chain |
+| `--header 'Cookie: a=b'` | send extra request headers |
+| `--method HEAD` | avoid downloading bodies |
+| `--from-file resp.txt` | audit saved output of `curl -i` |
+| `--baseline ok.json` | only report what is new compared with a saved run |
+| `--fail-on serious` | choose what makes the exit status nonzero |
 
-## Known gaps
+Some frameworks answer HEAD differently from GET, so GET is the default despite costing more.
 
-Speed is secondary to correct, repeatable results.
+## Adopting it on an old site
 
-## Questions
+A first run against a mature application usually prints a wall of findings. Save that as a baseline, commit it, and fail the pipeline only on regressions. Then work down the list, starting with cookies and caching, leaving Content Security Policy for last since it needs a report only trial period before enforcement.
 
-**Is the ordering deterministic?**
-Findings are ordered by position, then by rule name.
+## Policy files
 
-**Does it work in pipelines?**
-That is the main use. Check the exit code, or parse the ndjson.
-
-**How big can inputs be?**
-Inputs are processed certificate by certificate, so size is bounded by disk, not memory.
-
-
-## Helping out
-
-Bug reports with a tiny reproducing certificate get fixed first.
-
-## Notes on TLS certificates
-
-The subject CN is ignored by modern clients when a SAN extension is present. Wildcards cover exactly one label, not sub-subdomains. Public certificate lifetimes are capped and keep getting shorter. PEM bundles can hold certificates in any order, but servers expect leaf first. Clock skew on a client makes a fresh certificate look not-yet-valid. Intermediate certificates must be sent by the server; clients rarely fetch them.
-
-## Sample output
+Teams with their own rules can describe them:
 
 ```
-sakow [repair] certificate #1: the subject CN is ignored by modern clients when a SAN exten
-sakow [note] certificate #2: wildcards cover exactly one label, not sub-subdomains
-sakow [note] certificate #3: public certificate lifetimes are capped and keep getting sho
-sakow [repair] certificate #4: PEM bundles can hold certificates in any order, but servers 
-sakow [note] certificate #5: clock skew on a client makes a fresh certificate look not-ye
-sakow [pass] certificate #6: intermediate certificates must be sent by the server; client
+require  referrer-policy  strict-origin-when-cross-origin
+forbid   x-powered-by
+maxage   strict-transport-security  15552000
 ```
 
-## Tests
+Point to it with `--policy house.rules`. Built in checks still apply unless a line begins with `disable`.
 
-Each rule has a fixture under tests/ and an expected report; the runner diffs them exactly. A fixed bug gets a new fixture.
+## Keep in mind
 
-## Choices made
+Headers often differ by path, status code and whether you are signed in. Audit a login page, an authenticated API call, a static asset and an error page before concluding anything. sakow looks at one response at a time and cannot discover the rest of your site for you. It also cannot see `meta` tags in the body, so a policy delivered that way will be reported as absent.
 
-Flags only, no config file. Output is ordered and reproducible. Strict by default, with flags to loosen.
+## Reading a cookie finding
 
-## History
-
-- v0.1.0: initial tagged release.
+The session row in the sample lists two gaps. Without `HttpOnly`, any injected script can read the value and send it elsewhere. Without `SameSite`, older browsers attach it to requests started by other sites. Both are one line fixes in most frameworks, and neither changes anything a signed in user can see.
